@@ -1,0 +1,471 @@
+toca instalar kubectl
+. Descargar kubectl
+Primero identifica la arquitectura:
+uname -m
+
+
+Si devuelve x86_64:
+curl -O https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl
+
+
+Si devuelve aarch64:
+curl -O https://dl.k8s.io/release/v1.35.0/bin/linux/arm64/kubectl
+
+
+2. Instalarlo
+chmod +x kubectl
+
+sudo mv kubectl /usr/local/bin/kubectl
+
+
+Configurar kubectl:
+Conocer nombre del cluster
+aws eks list-clusters --region us-east-1
+
+
+aws eks update-kubeconfig \
+  --region us-east-1 \
+  --name NOMBRE_CLUSTER
+  
+aws eks update-kubeconfig --region us-east-1 --name Test
+
+
+Esto configura el archivo:
+~/.kube/config
+
+Validar conexion.
+kubectl config get-contexts
+
+
+
+
+Crear rol para procesos y agregar esta policy: 
+
+AmazonEKSClusterAdminPolicy
+
+
+aws eks describe-access-entry \
+  --cluster-name Test \
+  --principal-arn arn:aws:iam::134383757275:role/AmazonEKSNodeRole \
+  --region us-east-1
+
+
+
+Ese rol se usa para hacer temas administrativos:
+aws eks update-kubeconfig \
+  --region us-east-1 \
+  --name Test \
+  --role-arn arn:aws:iam::134383757275:role/EksAdminCustom
+  
+Este comando me sirve para ver que usuario esta usando kubectl: kubectl auth whoami
+
+
+
+
+crear un archivo llamado helm-pod.yaml
+
+
+apiVersion: v1
+kind: Pod
+metadata:
+  name: helm-client
+  namespace: default
+spec:
+  containers:
+    - name: helm
+      image: alpine/helm:3.22.2
+      command: ["sleep", "3600"]
+	  
+	  
+	
+desde el server con acceso al cluster:
+kubectl apply -f helm-pod.yaml
+
+
+
+kubectl exec -it helm-client -- sh
+
+
+
+
+Instalar aws alb controller:
+
+Entrar al pod.
+kubectl exec -it helm-client -- sh
+
+
+agregar el repo de los charts de aws:
+ejeuctar dentro del contenedor estos comandos:
+helm repo add eks https://aws.github.io/eks-charts
+helm repo update
+helm repo list
+
+
+3. Antes de instalarlo
+Hay algo importante: el Pod helm-client ejecuta Helm, pero el controlador que vamos a instalar necesita permisos IAM propios para crear y administrar los Load Balancers en AWS.
+
+Por eso debemos diferenciar:
+Componente	Función
+helm-client	Ejecuta los comandos Helm.
+helm-installer	ServiceAccount que permite instalar recursos en Kubernetes.
+aws-load-balancer-controller	Controlador que se desplegará en kube-system.
+IAM Role del controlador	Le permite operar sobre los recursos de AWS.
+Ejecuta primero los tres comandos anteriores y compárteme el resultado de helm search repo. Después continuamos con la instalación y la configuración de permisos IAM mediante EKS Pod Identity.
+
+
+
+
+
+
+Validar:
+aws eks describe-cluster \
+  --name Test \
+  --region us-east-1 \
+  --query 'cluster.{Status:status,Version:version,VpcId:resourcesVpcConfig.vpcId}'
+  
+ 
+Debe rtornar 
+{
+    "Status": "ACTIVE",
+    "Version": "1.37",
+    "VpcId": "vpc-08dd9772"
+}
+
+
+Ver si el addons "eks-pod-identity-agent" que es el que me permite tener credenciales temporales esta instalado.
+[ec2-user@ip-172-31-16-135 ~]$ aws eks list-addons \
+  --cluster-name Test \
+  --region us-east-1
+{
+    "addons": [
+        "coredns",
+        "eks-node-monitoring-agent",
+        "eks-pod-identity-agent",
+        "external-dns",
+        "kube-proxy",
+        "metrics-server",
+        "vpc-cni"
+    ]
+}
+
+
+Si todo esa ok, desde la EC2 no desde el pod ejecutar lo siguiente:
+curl -o iam_policy.json \
+https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v3.6.3/docs/install/iam_policy.json
+
+Crear la politica:
+aws iam create-policy \
+  --policy-name AWSLoadBalancerControllerIAMPolicy \
+  --policy-document file://iam_policy.json
+
+
+
+Crear un rol y validar si existe un serviceaccount:
+kubectl get serviceaccount aws-load-balancer-controller -n kube-system
+
+
+eksctl create podidentityassociation \
+  --cluster Test \
+  --namespace kube-system \
+  --service-account-name aws-load-balancer-controller \
+  --permission-policy-arns arn:aws:iam::134383757275:policy/AWSLoadBalancerControllerIAMPolicy \
+  --role-name AmazonEKSLoadBalancerControllerRole \
+  --create-service-account \
+  --region us-east-1
+  
+  
+
+La polity y el rol se pueden crear desde la consola:
+politica:AWSLoadBalancerControllerIAMPolicy
+rol: AmazonEKSLoadBalancerControllerRole 
+
+
+relacion de confianza del rol:
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Principal": {
+                "Service": "pods.eks.amazonaws.com"
+            },
+            "Action": [
+                "sts:AssumeRole",
+                "sts:TagSession"
+            ]
+        }
+    ]
+}
+
+
+
+Luego crear el Create Pod Identity association  y validarlo.
+
+kubectl create serviceaccount aws-load-balancer-controller -n kube-system
+
+aws eks list-pod-identity-associations \
+  --cluster-name Test \
+  --region us-east-1
+  
+Debe retornar algo como esto:
+{
+    "associations": [
+        {
+            "clusterName": "Test",
+            "namespace": "kube-system",
+            "serviceAccount": "aws-load-balancer-controller",
+            "associationArn": "arn:aws:eks:us-east-1:134383757275:podidentityassociation/Test/a-csus69sxlzfnkdima",
+            "associationId": "a-csus69sxlzfnkdima"
+        },
+        {
+            "clusterName": "Test",
+            "namespace": "external-dns",
+            "serviceAccount": "external-dns",
+            "associationArn": "arn:aws:eks:us-east-1:134383757275:podidentityassociation/Test/a-g61uhtyy1iolqocca",
+            "associationId": "a-g61uhtyy1iolqocca",
+            "ownerArn": "arn:aws:eks:us-east-1:134383757275:addon/Test/external-dns/7cd15976-62da-9290-6941-1f574f26c860"
+        }
+    ]
+}
+
+
+Validar el service account :
+kubectl get serviceaccount aws-load-balancer-controller -n kube-system
+
+Entrar al pod de helm.
+kubectl exec -it helm-client -- sh
+
+Actualizar el repo:
+helm repo update eks
+
+Instalar controler aws 
+helm install aws-load-balancer-controller eks/aws-load-balancer-controller -n kube-system --set clusterName=Test --set serviceAccount.create=false  --set serviceAccount.name=aws-load-balancer-controller --version 3.6.3
+   
+
+Si aparece un error como el siguiente  toca agregar permisos a helm:
+
+
+Error: INSTALLATION FAILED: failed to install CRD crds/crds.yaml: 4 errors occurred:
+sh: Error:: not found
+/apps #         * customresourcedefinitions.apiextensions.k8s.io is forbidden: User "system:serviceaccount:default:default" cannot create resource "customresourcedefinitions" in API group "apiextensions
+.k8s.io" at the cluster scope
+
+
+kubectl create serviceaccount helm-installer -n default
+kubectl create clusterrolebinding helm-installer-admin --clusterrole=cluster-admin --serviceaccount=default:helm-installer
+  
+  
+Esto permite que Helm instale recursos tanto dentro de namespaces como a nivel global del clúster.
+
+Solo laboratorio
+cluster-admin concede permisos muy amplios. En producción se debe utilizar RBAC con privilegios mínimos.
+ 
+
+
+
+kubectl delete pod helm-client
+kubectl apply -f helm-pod.yaml
+kubectl get pod helm-client
+
+kubectl get pod helm-client -o jsonpath='{.spec.serviceAccountName}'
+  
+  
+helm repo add eks https://aws.github.io/eks-charts
+helm repo update
+helm repo list
+
+helm install aws-load-balancer-controller \
+  eks/aws-load-balancer-controller \
+  -n kube-system \
+  --set clusterName=Test \
+  --set serviceAccount.create=false \
+  --set serviceAccount.name=aws-load-balancer-controller \
+  --version 3.6.3
+
+
+Fuera del pod correr:
+kubectl get pods -n kube-system -l app.kubernetes.io/name=aws-load-balancer-controller
+  
+Ver error del pod controler alb   
+
+
+kubectl logs -n kube-system aws-load-balancer-controller-6cc94797fb-hl65l --previous
+   
+   
+
+{"level":"info","ts":"2026-12-26T17:32:20Z","msg":"version","GitVersion":"v3.6.3","GitCommit":"e8491dea5e67f678c13347d1a2b46a5afc6dc538","BuildDate":"2026-11-13T00:35:58+0000"}
+{"level":"error","ts":"2026-12-26T17:32:25Z","logger":"setup","msg":"unable to initialize AWS cloud","error":"failed to get VPC ID: failed to fetch VPC ID from instance metadata: error in fetching vpc id through ec2 metadata: get mac metadata: operation error ec2imds: GetMetadata, canceled, context deadline exceeded"}
+
+
+
+¿Qué significa?
+
+El AWS Load Balancer Controller está intentando descubrir automáticamente el ID de la VPC mediante los metadatos de EC2 (IMDS), pero no consigue acceder a ellos.
+
+Esto puede suceder porque los Pods no tienen acceso al servicio de metadatos de las instancias EC2, algo habitual en determinados diseños de red de EKS.
+
+La solución es sencilla: indicarle explícitamente al controlador la región y el ID de la VPC.
+
+
+dede la ec2 ejecutar:
+
+aws eks describe-cluster \
+  --name Test \
+  --region us-east-1 \
+  --query 'cluster.resourcesVpcConfig.vpcId' \
+  
+Esto retorna el id de la vpc: vpc-08dd9772
+
+
+3. Actualizar la instalación Helm
+No necesitas desinstalar el controlador. Vamos a actualizar el release existente.
+
+Entra al Pod:
+kubectl exec -it helm-client -- sh
+
+
+
+helm upgrade aws-load-balancer-controller \
+  eks/aws-load-balancer-controller \
+  -n kube-system \
+  --set clusterName=Test \
+  --set region=us-east-1 \
+  --set vpcId=vpc-08dd9772 \
+  --set serviceAccount.create=false \
+  --set serviceAccount.name=aws-load-balancer-controller \
+  --version 3.6.3
+
+
+
+
+ 
+Crear app:
+kubectl apply -f demo1.yaml
+
+kubectl create namespace alb-demo
+kubectl create deployment demo1 --image=nginx:alpine -n alb-demo
+
+
+Create el ingress:
+kubectl create ingress demo1-ingress \
+  --class=alb \
+  --rule="/appdemo*=demo1:80" \
+  -n alb-demo
+  
+ 
+kubectl annotate ingress demo1-ingress \
+  alb.ingress.kubernetes.io/scheme=internet-facing \
+  alb.ingress.kubernetes.io/target-type=ip \
+  -n alb-demo
+  
+
+kubectl exec -n alb-demo deployment/demo1 -- sh -c 'mkdir -p /usr/share/nginx/html/appdemo && echo "<h1>Demo1 funcionando correctamente en EKS</h1>" > /usr/share/nginx/html/appdemo/index.html'
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+2. Dale permisos de Kubernetes al Pod de Helm
+Hay algo que debemos configurar: el Pod helm-client utiliza una ServiceAccount de Kubernetes. Por defecto, la cuenta default no tiene permisos suficientes para instalar componentes a nivel de clúster.
+
+Desde tu EC2, ejecuta:
+kubectl create serviceaccount helm-installer
+
+
+Para este laboratorio, asígnale permisos administrativos:
+kubectl create clusterrolebinding helm-installer-admin \
+  --clusterrole=cluster-admin \
+  --serviceaccount=default:helm-installer
+
+
+Ahora modifica tu archivo helm-pod.yaml:
+apiVersion: v1
+kind: Pod
+metadata:
+  name: helm-client
+  namespace: default
+spec:
+  serviceAccountName: helm-installer
+  containers:
+    - name: helm
+      image: alpine/helm:3.22.2
+      command: ["sh", "-c", "sleep 3600"]
+
+
+Recrea el Pod:
+kubectl delete pod helm-client
+kubectl apply -f helm-pod.yaml
+
+
+El permiso cluster-admin es amplio; úsalo únicamente para este laboratorio.
+
+
+
+
+
+INSTALAR ARGOCD:
+2. Instalar Argo CD desde tu Pod Helm
+Como ya tienes el Pod helm-client y Helm funcionando, entra en él:
+
+kubectl exec -it helm-client -- sh
+
+
+helm repo add argo https://argoproj.github.io/argo-helm
+helm repo update
+
+
+helm install argocd argo/argo-cd \
+  --namespace argocd \
+  --create-namespace \
+  --set server.service.type=ClusterIP
+ 
+ 
+ 
+ 
+ 
+DESDE EL EC2:
+
+[ec2-user@ip-172-31-16-135 ~]$ kubectl get pods -n argocd
+NAME                                               READY   STATUS    RESTARTS      AGE
+argocd-application-controller-0                    0/1     Pending   0             2m4s
+argocd-applicationset-controller-685994458-xjxnw   0/1     Pending   0             2m4s
+argocd-dex-server-66d9bcb6fd-4t2ds                 0/1     Error     4 (78s ago)   2m5s
+argocd-notifications-controller-585f6f59b4-rnvjk   1/1     Running   0             2m6s
+argocd-redis-77f6d966dc-5xq4v                      1/1     Running   0             2m5s
+argocd-repo-server-76f564dddb-cwn98                1/1     Running   0             2m5s
+argocd-server-7549675887-88rl8                     0/1     Pending   0             2m5s
+[ec2-user@ip-172-31-16-135 ~]$
+
+
+kubectl get pods -n argocd
+kubectl get svc -n argocd
+
+Debes encontrar un servicio llamado argocd-server de tipo ClusterIP.
+4. Acceder a Argo CD de forma privada
+Para comenzar, utilizaremos port-forward, sin crear un Ingress ni un ALB.
+
+En tu EC2 ejecuta:
+
+
+ 
+ kubectl port-forward service/argocd-server -n argocd 8080:443
+ 
+
+kubectl get events -n argocd --sort-by=.lastTimestamp
+
+aws eks update-nodegroup-config \
+  --cluster-name Test \
+  --nodegroup-name testeks \
+  --scaling-config minSize=1,maxSize=3,desiredSize=2 \
+  --region us-east-1
+  
+kubectl get nodes -w
